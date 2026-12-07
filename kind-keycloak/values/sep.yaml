@@ -16,17 +16,14 @@ cloudUi:
   enabled: true
 toolhiveOperator:
   enabled: true
-# Charts before the global.stacklok toggles read these; later ones accept both while they
+# Charts before the global.stacklok toggle read this; later ones accept both while they
 # agree.
-enterpriseManager:
-  enabled: true
 registryServer:
   enabled: true
 
 global:
   stacklok:
     enterpriseManager:
-      enabled: true
       url: http://stacklok-enterprise-manager.stacklok.svc
     registryServer:
       enabled: true
@@ -308,6 +305,27 @@ ai-gateway-v2:
     enabled: true
   audit:
     enabled: true
+  # One stdout line per request, with its caller and conversation, beside the audit line with
+  # the same interaction_id. This install runs no PII scanner, so the text is recorded as
+  # sent; with scanning on, `content: redacted` (the default) records it as the scanner left
+  # it, and `content: raw` records it before redaction.
+  journal:
+    enabled: true
+    # subject.user is Keycloak's opaque sub; these name the caller on each line too.
+    subjectClaims: [preferred_username, email]
+    # A request a governance hook refused (model access, a budget) gets a line too, with
+    # `admission: refused` and `refused_by`. Its content is withheld unless the scanner read it.
+    includeRefused: true
+    # Each reply the client got is a second line, `record_kind: response`, with the same
+    # interaction_id. Responses are never scanned, so it holds what the model returned.
+    includeResponses: true
+    # Request headers to record in `request_headers`, to tell client tools apart when their
+    # user agent is a generic SDK string. Values are journaled in clear, so never list a
+    # header that carries a token; the chart refuses only well-known credential headers.
+    requestHeaders: [x-app]
+    # Bounds each line's content, newest message first, under a log shipper's per-event limit:
+    # 250000 fits CloudWatch Logs' 256 KiB. Long conversations are cut, not dropped.
+    maxContentBytes: 250000
   # The in-cluster mock provider up.sh deploys when MOCK_PROVIDER_IMAGE is set. It answers
   # like Anthropic and OpenAI with a fixed reply, so the gateway works with no provider key.
   # The blocks are not marked `mock: true`, because that skips the budgets-capture hook and a

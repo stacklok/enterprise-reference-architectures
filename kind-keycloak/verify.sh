@@ -8,7 +8,8 @@
 #   1. alice, an ordinary user, signs in to the console through Keycloak.
 #   2. A user added to Keycloak is refused until sync-users.sh pushes it, then accepted.
 #   3. admin sets the org-wide default budget, when none is set.
-#   4. alice sends one AI Gateway request, and her day's spend rises.
+#   4. alice sends one AI Gateway request, her day's spend rises, and the gateway journals
+#      the request and its response on its stdout.
 #   5. admin registers the sample MCP server as a connector and grants it to the everyone
 #      group; alice then sees it among her connectors and turns it on.
 #   6. alice signs in to the Connector Gateway as an MCP client does, and lists the
@@ -167,13 +168,16 @@ spent() {
   body "$r" | jq -re '.day.used_usd' || fail "alice's budget summary has no day.used_usd: $(body "$r")"
 }
 before="$(spent)" || exit 1
-message="$(jq -cn --arg m "$MODEL" '{model: $m, max_tokens: 16, messages: [{role: "user", content: "Say hello."}]}')"
+# A marker unique to this run, so the journal check finds this request's line and no other.
+marker="verify-$(openssl rand -hex 8)"
+message="$(jq -cn --arg m "$MODEL" --arg t "Say hello. ($marker)" \
+  '{model: $m, max_tokens: 16, messages: [{role: "user", content: $t}]}')"
 anthropic() { https -X POST "$GATEWAY/anthropic/v1/messages" -H 'anthropic-version: 2023-06-01' \
   -H 'Content-Type: application/json' -w '\n%{http_code}' "$@" -d "$message"; }
 expect 401 "$(anthropic)" "the AI Gateway without a token"
 r=""
 for _ in $(seq 1 24); do
-  r="$(anthropic -H "Authorization: Bearer $alice_token")"
+  r="$(anthropic -H "Authorization: Bearer $alice_token" -H 'x-app: verify.sh')"
   [ "$(status "$r")" = 200 ] && break
   sleep 5
 done
@@ -189,6 +193,41 @@ done
 awk -v a="$after" -v b="$before" 'BEGIN { exit !(a > b) }' ||
   fail "alice's spend today stayed at $before USD after the request"
 pass "alice's spend today rose from $before to $after USD"
+
+# journal_lines: the gateway's journal lines that contain $1, or nothing while it has not
+# written one yet. It never fails, so the caller's retry loop runs under errexit.
+journal_lines() {
+  kubectl -n "$NAMESPACE" logs -l "app.kubernetes.io/name=ai-gateway-v2,app.kubernetes.io/instance=$RELEASE" \
+    --tail=-1 2>/dev/null | grep -F "$1" | jq -c 'select(.logger == "journal")' 2>/dev/null || true
+}
+line=""
+for _ in $(seq 1 15); do
+  line="$(journal_lines "$marker" | head -n 1)"
+  [ -n "$line" ] && break
+  sleep 2
+done
+[ -n "$line" ] || fail "the AI Gateway wrote no journal line for alice's request"
+printf '%s' "$line" | jq -e --arg m "$MODEL" \
+  '.record.admission == "admitted" and .record.target.model == $m and (.record.interaction_id | length > 0)' \
+  >/dev/null || fail "the journal line for alice's request is missing its admission, model or interaction_id: $line"
+printf '%s' "$line" | jq -e \
+  '.record.subject.claims == {preferred_username: "alice", email: "alice@example.com"}' \
+  >/dev/null || fail "the journal line does not name alice by her username and email: $line"
+printf '%s' "$line" | jq -e '.record.request_headers["x-app"] == "verify.sh"' \
+  >/dev/null || fail "the journal line does not record the request's x-app header: $line"
+interaction="$(printf '%s' "$line" | jq -r '.record.interaction_id')"
+pass "the gateway journaled alice's request ($interaction)"
+# The response line carries none of the request, so it is found by the request's interaction_id.
+response=""
+for _ in $(seq 1 15); do
+  response="$(journal_lines "$interaction" | jq -c 'select(.record.record_kind == "response")' | head -n 1)"
+  [ -n "$response" ] && break
+  sleep 2
+done
+[ -n "$response" ] || fail "the AI Gateway wrote no response line for alice's request ($interaction)"
+printf '%s' "$response" | jq -e '.record.response.outcome == "delivered" and .record.response.status == 200' \
+  >/dev/null || fail "the response line for alice's request is not a delivered 200: $response"
+pass "the gateway journaled the reply alice got"
 
 # --- 5. Connector --------------------------------------------------------------------------
 step "5. admin adds a connector and alice sees it"

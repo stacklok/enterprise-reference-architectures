@@ -141,9 +141,28 @@ EOF
 EXTRA_VALUES=my-providers.yaml ./up.sh
 ```
 
+With a real provider, the [conversation journal](#conversation-journal) records your users'
+real prompts and the model's replies, unredacted, on the AI Gateway's stdout. This install
+runs no PII scanner, so anyone who can read the pod's logs can read them.
+
+## Conversation journal
+
+The AI Gateway writes one JSON line on its stdout for each request, tagged
+`"logger":"journal"`. Read the lines with:
+
+```sh
+KUBECONFIG=.state/kubeconfig kubectl -n stacklok logs -l app.kubernetes.io/name=ai-gateway-v2 \
+  --tail=-1 | jq 'select(.logger == "journal") | .record'
+```
+
+The `journal` block in `values/sep.yaml` names the caller by username and email, adds a
+line for each refused request and each delivered response, records the `x-app` header, and
+bounds each line to fit CloudWatch Logs; its comments say what each value does.
+
 ## Verify
 
-`./verify.sh` checks a running install through the public hostnames, using only the APIs:
+`./verify.sh` checks a running install through the public hostnames, using the APIs and,
+for the journal, the AI Gateway's logs:
 
 1. `alice`, an ordinary user, signs in to the console through Keycloak, and Enterprise
    Manager accepts her token.
@@ -153,8 +172,11 @@ EXTRA_VALUES=my-providers.yaml ./up.sh
    run reuses the name, so nothing piles up.
 3. `admin` sets the org-wide default budget (5 USD a day) when none is set. `alice` cannot
    change it.
-4. `alice` sends one AI Gateway request. The request without a token is refused, and her
-   spend for the day rises.
+4. `alice` sends one AI Gateway request. The request without a token is refused, her spend
+   for the day rises, and the gateway writes the request to its
+   [conversation journal](#conversation-journal). The request line names her by her Keycloak
+   username and email under `subject.claims` and records the request's `x-app` header, and a
+   response line with the same `interaction_id` holds the reply she got.
 5. `admin` registers the sample MCP server as the connector `verify-fetch` and grants it to
    `everyone`. `alice` then sees it among her connectors and turns it on. Each run replaces
    `verify-fetch`.

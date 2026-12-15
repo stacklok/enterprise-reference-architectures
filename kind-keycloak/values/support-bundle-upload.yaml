@@ -1,0 +1,22 @@
+# SPDX-FileCopyrightText: Copyright 2026 Stacklok, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Turns on the scheduled support bundle upload. Layer it over sep.yaml:
+#
+#   EXTRA_VALUES=values/support-bundle-upload.yaml ./up.sh
+#
+# Every six hours a Job collects up to the last 24 hours of logs and the cluster state of the
+# stacklok namespace, masks credentials line by line (a secret logged across three or more
+# lines is not masked), and sends the bundle to Stacklok support through the
+# Replicated SDK. It stops sending when the license expires. The SDK reads the license that
+# the released chart carries, so this needs the chart from oci.stacklok.com, not CHART, and a
+# route from the cluster to replicated.app.
+
+replicated:
+  enabled: true
+  # up.sh creates enterprise-pull-secret from the license before the install, so the SDK
+  # must not create a second one with the same name. The SDK's own image needs no credential.
+  createPullSecret: false
+supportBundle:
+  scheduledUpload:
+    enabled: true

@@ -121,6 +121,23 @@ SEP's directory accepts a user only after the sync, so a new user can sign in on
 run. Each sync replaces group membership to match Keycloak. It does not remove a user who was
 deleted from Keycloak.
 
+## Automate with a client-credentials token
+
+The realm has a `terraform-pipeline` client for pipelines and scripts that call SEP's admin
+API with no one signing in. Its service account is in `platform-admins`, so its tokens carry
+the admin group and the platform audience. Request one and pass it to the tool as a bearer
+token:
+
+```sh
+export KUBECONFIG=.state/kubeconfig
+SECRET="$(kubectl -n stacklok get secret kind-keycloak-terraform-pipeline -o jsonpath='{.data.client-secret}' | base64 -d)"
+export STACKLOK_TOKEN="$(curl -sS --cacert .state/ca.crt https://auth.127-0-0-1.sslip.io/realms/stacklok/protocol/openid-connect/token \
+  -d grant_type=client_credentials -d client_id=terraform-pipeline -d client_secret="$SECRET" | jq -r .access_token)"
+```
+
+Tokens last an hour. A cluster created before this client existed keeps its old realm, so
+`./down.sh` and `./up.sh` again to get it.
+
 ## Use a real LLM provider
 
 `values/sep.yaml` points the gateway at an in-cluster mock provider that this directory does
@@ -159,6 +176,39 @@ The `journal` block in `values/sep.yaml` names the caller by username and email,
 line for each refused request and each delivered response, records the `x-app` header, and
 bounds each line to fit CloudWatch Logs; its comments say what each value does.
 
+## Scheduled support bundle upload
+
+During a proof of concept, the install can send Stacklok support a
+[support bundle](https://troubleshoot.sh/docs/support-bundle/introduction/) every six hours,
+so support can read the logs without asking you for them. It is off unless you turn it on:
+
+```sh
+EXTRA_VALUES=values/support-bundle-upload.yaml ./up.sh
+```
+
+- **What it sends.** Up to the last 24 hours of logs and the Kubernetes resources of the
+  `stacklok` namespace, plus cluster metadata such as nodes and CRDs. It reads no Secret, drops
+  the AI Gateway's conversation journal lines, and masks credentials, the license ID and the
+  part of each email address before the `@`. The masking works line by line, so a secret that
+  a component logs across three or more lines, such as pretty-printed JSON, is not masked.
+- **Where it goes.** The Replicated SDK uploads each bundle to Replicated, where Stacklok
+  support opens it.
+- **When it stops.** Each run checks the license first. Once the license expires, runs send
+  nothing.
+- **What it needs.** The released chart, because the SDK reads the license that chart
+  carries, so it does not work with `CHART`. The cluster also needs a route to
+  `replicated.app`.
+
+To send a bundle now instead of at the next six-hour mark:
+
+```sh
+KUBECONFIG=.state/kubeconfig kubectl -n stacklok create job --from=cronjob/stacklok-support-bundle-upload support-bundle-now
+```
+
+To see what a bundle holds before you turn it on, generate one on your machine with the same
+recipe and redactor, `kubectl support-bundle --load-cluster-specs`, and open the archive. To
+turn the upload off, run `./up.sh` again without the file.
+
 ## Verify
 
 `./verify.sh` checks a running install through the public hostnames, using the APIs and,
@@ -184,10 +234,15 @@ for the journal, the AI Gateway's logs:
    itself, she consents and signs in through Keycloak, and the client exchanges the code for a
    token. Her MCP session then lists the `fetch` tool from `verify-fetch`. A request without a
    token is refused.
+7. When the [scheduled support bundle upload](#scheduled-support-bundle-upload) is on, the
+   check starts one run and confirms that it uploaded a bundle. That bundle reaches Stacklok
+   support like a scheduled one. When the upload is off, the step is skipped. When the
+   values turn it on but the installed chart version has no upload, the step fails.
 
 Step 4 sends one request through the gateway's Anthropic API, so it needs a provider: it
 asks for `VERIFY_MODEL`, `claude-haiku-4-5` unless you set it, which must be a model your
-provider serves. A run takes about half a minute.
+provider serves. A run takes about half a minute, and step 7 adds the time one bundle takes
+to collect and upload.
 
 ## Tear it down
 

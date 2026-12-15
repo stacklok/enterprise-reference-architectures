@@ -56,6 +56,21 @@
       ],
       "defaultClientScopes": ["basic", "openid", "email", "profile", "roles", "groups", "web-origins"],
       "optionalClientScopes": ["offline_access"]
+    },
+    {
+      "clientId": "terraform-pipeline",
+      "name": "Terraform pipeline (client credentials)",
+      "enabled": true,
+      "publicClient": false,
+      "secret": "${TERRAFORM_PIPELINE_CLIENT_SECRET}",
+      "standardFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": true,
+      "protocolMappers": [
+        {"name": "desktop-client-audience", "protocol": "openid-connect", "protocolMapper": "oidc-audience-mapper", "config": {"included.custom.audience": "desktop-client", "id.token.claim": "false", "access.token.claim": "true"}}
+      ],
+      "defaultClientScopes": ["basic", "openid", "groups"],
+      "optionalClientScopes": []
     }
   ],
   "clientScopes": [
@@ -104,6 +119,10 @@
     {"name": "platform-admins", "path": "/platform-admins"}
   ],
   "users": [
+    {
+      "username": "service-account-terraform-pipeline", "enabled": true, "serviceAccountClientId": "terraform-pipeline",
+      "groups": ["/platform-admins"]
+    },
     {
       "username": "admin", "enabled": true, "emailVerified": true, "email": "admin@example.com",
       "firstName": "Platform", "lastName": "Admin",

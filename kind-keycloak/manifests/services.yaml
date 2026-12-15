@@ -234,6 +234,11 @@ spec:
                 secretKeyRef:
                   name: kind-keycloak-oidc-client
                   key: client-secret
+            - name: TERRAFORM_PIPELINE_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: kind-keycloak-terraform-pipeline
+                  key: client-secret
           ports:
             - name: http
               containerPort: 8080

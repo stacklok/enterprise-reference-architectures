@@ -141,6 +141,7 @@ generate_secrets() {
     --from-literal=hmac-secret="$(openssl rand -hex 32)"
   new_secret kind-keycloak-scim-token --from-literal=token="$(openssl rand -hex 32)"
   new_secret kind-keycloak-oidc-client --from-literal=client-secret="$(password)"
+  new_secret kind-keycloak-terraform-pipeline --from-literal=client-secret="$(password)"
   new_secret kind-keycloak-cloud-ui --from-literal=secret="$(openssl rand -hex 32)"
   # Not a credential: the mock provider's Anthropic route only refuses an empty key.
   new_secret kind-keycloak-mock-provider --from-literal=api-key=mock-provider-placeholder

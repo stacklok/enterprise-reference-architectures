@@ -25,6 +25,10 @@ global:
   stacklok:
     enterpriseManager:
       url: http://stacklok-enterprise-manager.stacklok.svc
+      # Enterprise Manager's gRPC TLS listener. AI Gateway reads its model catalog over it
+      # and derives its Directory connection from this switch.
+      grpcTls:
+        enabled: true
     registryServer:
       enabled: true
     aiGatewayV2:
@@ -77,7 +81,6 @@ enterprise-manager:
       credentialSaSubjectAllowlist:
         - system:serviceaccount:stacklok:stacklok-connector-gateway
     tls:
-      enabled: true
       issuerRef:
         name: kind-keycloak-grpc-ca
         kind: Issuer
@@ -125,6 +128,14 @@ enterprise-manager:
     kek:
       enabled: true
       existingSecret: kind-keycloak-directory-kek
+    # The audit trail records a SCIM bearer token only as an HMAC under a key, so a reader of the
+    # trail cannot test guesses against a weak token. Enterprise Manager creates the key Secret on
+    # first start, which suits this install because no key has to exist outside the cluster. The
+    # name is pinned so that renaming the release does not mint a new key and break correlation in
+    # the trail. To bring your own key instead, set existingSecret to a Secret holding a printable
+    # key of at least 32 bytes.
+    auditFingerprint:
+      secretName: kind-keycloak-audit-fingerprint
     scimExternalBaseURL: https://em.127-0-0-1.sslip.io
     # sync-users.sh pushes Keycloak's users and groups here. externalId is the Keycloak
     # user id, which is the token's sub.
@@ -133,6 +144,12 @@ enterprise-manager:
         issuer_url: https://auth.127-0-0-1.sslip.io/realms/stacklok
         audience: desktop-client
         binding_claim: sub
+        # Off: sub is Keycloak's immutable user id, so Directory accepts it as is. Directory
+        # refuses a binding claim users can change, such as email or preferred_username,
+        # because a user who sets it to another user's value takes over that user's
+        # binding. Set true only on a throwaway test install that binds on such a claim;
+        # never in production.
+        insecure_allow_mutable_binding_claim: false
         scim_bearer_token_ref:
           namespace: stacklok
           name: kind-keycloak-scim-token
@@ -141,6 +158,11 @@ enterprise-manager:
     connectorVerification:
       allowedPrivateRanges:
         - 10.96.0.0/16
+    # Periodically probes published connector endpoints from the Connector Gateway so
+    # unreachable MCP backends surface as a warning without unpublishing them. Keeps the
+    # chart's default cadence, failure threshold, backoff cap, and concurrency.
+    connectorReachability:
+      enabled: true
   enterpriseConfig:
     registry:
       value:
@@ -240,11 +262,32 @@ connector-gateway:
         clientId: connector-gateway
         audience: https://connectors.127-0-0-1.sslip.io/gw/mcp
         scopes: ["openid", "offline_access"]
+    # Code mode adds an execute_tool_script tool: an agent sends a short Starlark script that
+    # calls the user's tools as functions and gets one result back, instead of one round trip
+    # per call. Each tool call a script makes is checked and metered like a direct call. It is
+    # on by default; this install writes it out to show the knobs. Set enabled: false to hide
+    # the tool.
+    codeMode:
+      enabled: true
+      # Each script runs in its own process with 128Mi of memory. This many run at once per
+      # gateway pod, shared by every user; another script waits for a free slot. Two suits a
+      # proof of concept. Raise it with 128Mi more of the gateway's memory limit per script.
+      maxConcurrentScripts: 2
+      # Bounds each tool call a script makes. Raise it for tools that take longer than this,
+      # such as slow storage operations.
+      toolCallTimeout: 30s
   enterpriseConfig:
     authServer:
       schema_version: v0.1.0
       allowed_audiences:
         - https://connectors.127-0-0-1.sslip.io/gw/mcp
+      # Confidential client registration lets /oauth/register issue a client secret to any
+      # client that registers with client_secret_basic or client_secret_post, for MCP clients
+      # that register no other way (M365 Copilot). The endpoint is unauthenticated, so any
+      # caller then gets a secret; redirect URIs, when present, must be https and non-loopback.
+      # The chart turns it on by default for an https issuer, as this one is, and leaves it off
+      # over http or with insecure_allow_http. Set false to keep registration public-only.
+      allow_confidential_client_registration: true
       storage:
         type: redis
         redis_config:
@@ -289,13 +332,14 @@ ai-gateway-v2:
         bindingClaim: sub
         # In-cluster JWKS avoids a hairpin through the Gateway.
         jwksUri: http://keycloak.stacklok.svc.cluster.local:8080/realms/stacklok/protocol/openid-connect/certs
+  # The Directory connection is derived from Enterprise Manager's TLS listener;
+  # modelAccess.enabled below makes the gateway resolve callers through it.
   directory:
-    endpoint: stacklok-enterprise-manager.stacklok.svc:9091
-    # The cleartext listener; every call still carries a projected token.
-    insecure: true
     groupsResolutionIssuer: https://auth.127-0-0-1.sslip.io/realms/stacklok
-    tokenProjection:
-      enabled: true
+    # The listener is signed by kind-keycloak-grpc-ca, not the webhook issuer, so the
+    # webhook bundle does not verify it; this Secret holds the gRPC CA.
+    caBundle:
+      secretName: kind-keycloak-grpc-ca
   # Metered: a request is refused until an admin sets a budget that covers the caller.
   budgets:
     endpoint: https://stacklok-enterprise-manager.stacklok.svc:443
@@ -303,6 +347,9 @@ ai-gateway-v2:
       enabled: true
   modelAccess:
     enabled: true
+  # On, like the global switch above. A local audit block replaces the global one in full, so
+  # `enabled: false` here turns off this gateway's audit alone; without this block the global
+  # value decides, and audit is on when neither is set.
   audit:
     enabled: true
   # One stdout line per request, with its caller and conversation, beside the audit line with
@@ -348,3 +395,17 @@ ai-gateway-v2:
       - name: traefik-gateway
         namespace: traefik
         sectionName: websecure
+# Workspace is an experiment behind a license entitlement, so this install leaves it off and the
+# block below changes nothing here. Turn it on with `global.stacklok.experiments.workspace.enabled`
+# and your license. Its audit events (project and chat creation, credential access, tool-call
+# refusals) follow `global.stacklok.audit.enabled` above, so they would be on here. The empty block
+# sets no override of its own. To differ from the fleet default, set `enabled` here: `false` stops
+# Workspace's events while the other components keep theirs, and `true` keeps them when the global
+# switch is off. Workspace's per-request operator log is not an audit event and stays on either way.
+workspace:
+  audit: {}
+  # Issues the mutual TLS certificates for the command execution provider, which runs as its own
+  # release and needs a CA issuer (`global.webhooks.issuerRef`). Turn it on with Workspace when agent
+  # commands should run on the provider.
+  execution:
+    enabled: false

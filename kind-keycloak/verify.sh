@@ -14,11 +14,12 @@
 #      group; alice then sees it among her connectors and turns it on.
 #   6. alice signs in to the Connector Gateway as an MCP client does, and lists the
 #      connector's tools.
+#   7. When the scheduled support bundle upload is on, one run uploads a bundle.
 #
 # It changes the install only in ways a re-run expects: a default budget when none exists,
 # a connector named verify-fetch replaced on every run, a directory user named verify-sync,
 # reused by every run and left deactivated, and one registered OAuth client per run on the
-# Connector Gateway.
+# Connector Gateway. With the upload on, each run also sends Stacklok support one bundle.
 # shellcheck source=lib/common.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib/common.sh"
 
@@ -341,5 +342,43 @@ done
 jq -e --arg n "$CONNECTOR" 'any(.[]; startswith($n + "_") and endswith("_fetch"))' <<<"$tools" >/dev/null ||
   fail "alice's tools/list has no fetch tool from $CONNECTOR: $tools"
 pass "alice's MCP session lists $(jq -r --arg n "$CONNECTOR" 'map(select(startswith($n + "_"))) | join(", ")' <<<"$tools")"
+jq -e 'index("execute_tool_script")' <<<"$tools" >/dev/null ||
+  fail "alice's tools/list has no execute_tool_script, though the values turn code mode on: $tools"
+pass "alice's MCP session lists the code mode tool"
+
+# --- 7. Scheduled support bundle upload ----------------------------------------------------
+UPLOAD_CRONJOB="$RELEASE-support-bundle-upload"
+upload_on="$(helm -n "$NAMESPACE" get values "$RELEASE" -o json | jq -r '.supportBundle.scheduledUpload.enabled // false')"
+if ! kubectl -n "$NAMESPACE" get cronjob "$UPLOAD_CRONJOB" >/dev/null 2>&1; then
+  # The chart ignores a value it does not know, so a chart without the upload renders no
+  # CronJob even when the values turn it on.
+  [ "$upload_on" != true ] ||
+    fail "the values turn the scheduled support bundle upload on, but there is no $UPLOAD_CRONJOB CronJob; install a chart version that has the upload"
+  step "7. skipped: the scheduled support bundle upload is off"
+else
+  step "7. one run of the scheduled support bundle upload sends a bundle"
+  job="verify-support-bundle-$(date +%s)"
+  kubectl -n "$NAMESPACE" create job --from="cronjob/$UPLOAD_CRONJOB" "$job" >/dev/null ||
+    fail "could not start a run of $UPLOAD_CRONJOB"
+  # The Job has no retries, so it ends either succeeded or failed. It may run for up to an
+  # hour, the Job's own deadline.
+  outcome=""
+  for _ in $(seq 1 720); do
+    outcome="$(kubectl -n "$NAMESPACE" get job "$job" -o jsonpath='{.status.succeeded}/{.status.failed}')"
+    case "$outcome" in 1/*) break ;; */1) break ;; esac
+    sleep 5
+  done
+  run_log="$(kubectl -n "$NAMESPACE" logs "job/$job" 2>&1 || true)"
+  case "$outcome" in
+    1/*) ;;
+    */1) fail "the upload run $job failed: $(tail -n 5 <<<"$run_log")" ;;
+    *) fail "the upload run $job did not finish within an hour" ;;
+  esac
+  # A run that finds the license expired also succeeds, but sends nothing.
+  sent="$(grep 'upload: sent' <<<"$run_log" || true)"
+  [ -n "$sent" ] || fail "the upload run $job sent no bundle: $(tail -n 5 <<<"$run_log")"
+  kubectl -n "$NAMESPACE" delete job "$job" >/dev/null
+  pass "${sent#*upload: }"
+fi
 
 log "all checks passed"

@@ -21,8 +21,30 @@ toolhiveOperator:
 registryServer:
   enabled: true
 
+# The preflight hook Job is off here: it runs before the install, needs cluster-scoped read
+# access for its ServiceAccount, and a proof of concept on kind gains little from gating
+# itself. Turn it on for a production install with `enforce: true`; it then fails
+# `helm install` and `helm upgrade` on a failed check instead of only reporting it.
+# With `enforce` on, the Job also signs in as Enterprise Manager's migration role and checks
+# that the admin role exists with BYPASSRLS, that the app role does not have it, and that the
+# migration role has CREATEROLE, so a missing attribute stops the install before Enterprise
+# Manager refuses to start at boot. It uses the migration password Secret and the database
+# values Enterprise Manager already has. This architecture creates those roles itself, so the
+# check adds nothing here. To run the check with a different login role, name a Secret that
+# holds its PostgreSQL URI in `preflight.enterpriseManagerDatabaseUri.existingSecret`; it
+# replaces the derived connection.
+preflight:
+  enforce: false
+
 global:
   stacklok:
+    # OpenShift mode drops the fixed user and group IDs from every pod, so OpenShift's
+    # restricted-v2 SecurityContextConstraint can assign its own. auto turns it on when the
+    # cluster serves the OpenShift Route API. kind serves no such API, so the pods keep their
+    # fixed IDs. Set true when you render the chart offline for an OpenShift cluster, for
+    # example with helm template or a GitOps tool.
+    platform:
+      openshift: auto
     enterpriseManager:
       url: http://stacklok-enterprise-manager.stacklok.svc
       # Enterprise Manager's gRPC TLS listener. AI Gateway reads its model catalog over it
@@ -124,7 +146,6 @@ enterprise-manager:
       name: kind-keycloak-ca
       key: ca.crt
   directory:
-    enabled: true
     kek:
       enabled: true
       existingSecret: kind-keycloak-directory-kek
@@ -405,7 +426,10 @@ ai-gateway-v2:
 workspace:
   audit: {}
   # Issues the mutual TLS certificates for the command execution provider, which runs as its own
-  # release and needs a CA issuer (`global.webhooks.issuerRef`). Turn it on with Workspace when agent
-  # commands should run on the provider.
+  # release and needs a CA issuer (`global.webhooks.issuerRef`). It also mounts Workspace's client
+  # certificate with the key-free CA bundle (`global.webhooks.caBundleSecret`), points Workspace at
+  # the provider Service and opens egress to it. Turn it on with Workspace when agent commands
+  # should run on the provider, and set `templateRevision` to the revision of the `workspace`
+  # template that the provider's template generator emits for your environment image.
   execution:
     enabled: false

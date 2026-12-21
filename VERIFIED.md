@@ -5,4 +5,4 @@ changes the architecture or what it installs. The table names the release each o
 
 | Architecture | Release | Released |
 |---|---|---|
-| [`kind-keycloak`](kind-keycloak/README.md) | 0.34.0 | 2026-12-14 |
+| [`kind-keycloak`](kind-keycloak/README.md) | 0.35.0 | 2026-12-17 |

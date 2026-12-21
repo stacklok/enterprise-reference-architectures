@@ -4,7 +4,7 @@
 # SPDX-FileCopyrightText: Copyright 2026 Stacklok, Inc.
 # SPDX-License-Identifier: Apache-2.0
 #
-# Shared settings and helpers for up.sh, verify.sh, sync-users.sh and down.sh. Sourced, not
+# Shared settings and helpers for up.sh, verify.sh, sync-users.sh, apply-terraform.sh and down.sh. Sourced, not
 # run. Every name and hostname the architecture uses is fixed here; secrets are generated
 # into the cluster or read from the environment, never written to this directory.
 
@@ -189,6 +189,45 @@ keycloak_admin_token() {
     --data-urlencode username=admin \
     --data-urlencode "password=$(secret_value kind-keycloak-keycloak admin-password)" |
     jq -re '.access_token'
+}
+
+# --- Terraform (opt-in, apply-terraform.sh) -------------------------------------------------
+TF_DIR="$ARCH_DIR/terraform"
+TF_STATE_FILE="$STATE_DIR/terraform.tfstate"
+TF_PLUGIN_DIR="$STATE_DIR/terraform-plugins"
+TF_CLI_CONFIG="$STATE_DIR/terraform.rc"
+# The sample MCP server the Terraform config's connector points at.
+MCP_SERVER=fetch
+
+# check_terraform_inputs: fail early unless terraform and the provider binary are in place.
+check_terraform_inputs() {
+  command -v terraform >/dev/null || die "terraform is required on PATH"
+  [ -n "${PROVIDER_BINARY:-}" ] || die "set PROVIDER_BINARY to the Stacklok Terraform provider binary"
+  [ -x "$PROVIDER_BINARY" ] || die "PROVIDER_BINARY names $PROVIDER_BINARY, which is not an executable"
+}
+
+# pipeline_token: an access token for the realm's terraform-pipeline client, whose service
+# account is a platform admin. Each Terraform command takes a fresh one, as a pipeline stage
+# does, because the provider never refreshes a token.
+pipeline_token() {
+  https -f -X POST "$ISSUER/protocol/openid-connect/token" \
+    --data-urlencode grant_type=client_credentials --data-urlencode client_id=terraform-pipeline \
+    --data-urlencode "client_secret=$(secret_value kind-keycloak-terraform-pipeline client-secret)" |
+    jq -re '.access_token'
+}
+
+# tf <terraform args...>: run Terraform on terraform/ against the running platform.
+tf() {
+  local token endpoint cmd=$1 extra=()
+  token="$(pipeline_token)" || die "Keycloak issued no token for terraform-pipeline"
+  endpoint="$(kubectl -n "$NAMESPACE" get mcpserver "$MCP_SERVER" -o jsonpath='{.status.url}')"
+  [ -n "$endpoint" ] || die "the $MCP_SERVER MCP server has no URL yet (kubectl -n $NAMESPACE get mcpserver $MCP_SERVER)"
+  case "$cmd" in plan | apply | destroy | output) extra=("-state=$TF_STATE_FILE") ;; esac
+  shift
+  TF_IN_AUTOMATION=1 TF_CLI_CONFIG_FILE="$TF_CLI_CONFIG" TF_DATA_DIR="$STATE_DIR/terraform-data" \
+    STACKLOK_ADDRESS="https://$HOST_EM" STACKLOK_TOKEN="$token" STACKLOK_CA_CERT_FILE="$CA_FILE" \
+    TF_VAR_connector_gateway_id="$CONNECTOR_GATEWAY_ID" TF_VAR_fetch_endpoint="$endpoint" \
+    terraform -chdir="$TF_DIR" "$cmd" ${extra[@]+"${extra[@]}"} "$@"
 }
 
 # retry <attempts> <delay> <command...>: run command until it succeeds.

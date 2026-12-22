@@ -9,6 +9,7 @@ terminal input, so CI can run them as they are.
 | `up.sh` | Creates the cluster and installs everything below. Safe to re-run. |
 | `verify.sh` | Smoke-tests a running install and exits non-zero on the first failure. |
 | `sync-users.sh` | Pushes Keycloak's users and groups into SEP's directory over SCIM. |
+| `apply-terraform.sh` | Optional. Applies [`terraform/`](terraform/main.tf) with the Stacklok Terraform provider. |
 | `down.sh` | Deletes the cluster and the local state. |
 
 With [Task](https://taskfile.dev) installed, each one is also a task in this directory:
@@ -138,6 +139,62 @@ export STACKLOK_TOKEN="$(curl -sS --cacert .state/ca.crt https://auth.127-0-0-1.
 Tokens last an hour. A cluster created before this client existed keeps its old realm, so
 `./down.sh` and `./up.sh` again to get it.
 
+## Manage groups, a connector and its access with Terraform
+
+[`terraform/`](terraform/main.tf) is a configuration for the Stacklok Terraform provider that
+declares what an approval committee signs off:
+
+| Resource | In this example |
+|---|---|
+| `stacklok_group` | `MCP Users`, an admin-authored group |
+| `stacklok_group_member` | `alice@example.com`, read from the directory with `stacklok_user` |
+| `stacklok_connector` | `tf-fetch`, the sample `fetch` MCP server, with no credential |
+| `stacklok_connector_group_access` | `MCP Users` is the whole set that may use `tf-fetch` |
+
+`bob` is in the directory and in no granted group, so step 9 of `verify.sh` uses him as the
+refused user. The Terraform step is off by default. Turn it on with the provider binary from
+your Stacklok release, unpacked from its archive for this machine's OS and CPU. `terraform`
+must be on `PATH`, and step 9's tool call needs outbound internet access:
+
+```sh
+TERRAFORM=1 PROVIDER_BINARY=/path/to/terraform-provider-stacklok ./up.sh
+```
+
+Or, on a running install:
+
+```sh
+PROVIDER_BINARY=/path/to/terraform-provider-stacklok ./apply-terraform.sh
+```
+
+Terraform runs the binary in place, with no registry or network install. It authenticates as
+the realm's `terraform-pipeline` client (see
+[Automate with a client-credentials token](#automate-with-a-client-credentials-token)) and takes a
+fresh token before each command, as a pipeline stage would. Its state is
+`.state/terraform.tfstate`, which `down.sh` deletes with the cluster.
+
+[`./verify.sh`](#verify) then adds step 9. To adapt `terraform/` to your pipeline:
+
+1. Install the provider from a mirror or your own registry instead of `PROVIDER_BINARY`.
+2. Point it at your Enterprise Manager with `STACKLOK_ADDRESS`, and at a private CA with
+   `STACKLOK_CA_CERT_FILE`.
+3. Give your pipeline's identity the platform admin action, as this install does for the
+   `platform-admins` group, and request its token right before each `plan` and `apply` as
+   `STACKLOK_TOKEN`.
+4. Replace the group, members and connector with the approved ones, and set
+   `connector_gateway_id` to the chart's `global.connectorGatewayId`. Drop
+   `allow_private_ips`, which the sample server needs because it runs at a cluster-internal
+   address.
+5. For a connector that needs a credential, use a `bearerToken` or `headerInjection` block with
+   a Kubernetes Secret or Vault reference, and list that reference in the chart's
+   `directory.kubernetesSecretRefs.allowed` or `directory.vaultSecretRefs.allowed`. This install
+   sets neither, because the sample server needs no credential.
+6. Keep Terraform's state in your pipeline's own backend.
+
+Out of scope: installing or upgrading the platform, which is Helm's job, and standalone MCP
+servers, which are managed through their CRDs. `fetch` here is applied by this directory, and
+Terraform only registers a connector to it. The provider manages users as group members only,
+and refuses connectors that need each user's own sign-in.
+
 ## Use a real LLM provider
 
 `values/sep.yaml` points the gateway at an in-cluster mock provider that this directory does
@@ -234,15 +291,40 @@ for the journal, the AI Gateway's logs:
    itself, she consents and signs in through Keycloak, and the client exchanges the code for a
    token. Her MCP session then lists the `fetch` tool from `verify-fetch`. A request without a
    token is refused.
-7. When the [scheduled support bundle upload](#scheduled-support-bundle-upload) is on, the
-   check starts one run and confirms that it uploaded a bundle. That bundle reaches Stacklok
-   support like a scheduled one. When the upload is off, the step is skipped. When the
-   values turn it on but the installed chart version has no upload, the step fails.
+7. The configuration a support bundle carries is current:
+   - The `stacklok-platform-summary` ConfigMap names the installed chart version and the
+     primary IdP's host, and shows the AI Gateway on exactly when it runs.
+   - The Connector Gateway's log holds a `connector.config` line that shows `verify-fetch`
+     served at the sample server's URL.
+   - `admin` adds the connector `verify-oauth-metadata`, which signs in through the primary
+     IdP. The gateway logs its `connector.config` line and a `connector.oauth_metadata` line
+     that shows the MCP server reachable.
+   - `admin` adds `verify-unreachable`, whose URL does not resolve. Directory saves it as
+     failed, and Enterprise Manager logs the failed check with `error_code: nxdomain`.
+   - `admin` adds a connector that names an identity provider that does not exist. Directory
+     refuses it, and Enterprise Manager's audit log records the refusal with its reason.
+   - The check then deletes the connectors it added.
+8. When the [scheduled support bundle upload](#scheduled-support-bundle-upload) is on, the
+   check starts one run and confirms that it collected every HTTPRoute in `stacklok` and
+   uploaded a bundle. That bundle reaches Stacklok support like a scheduled one. When the
+   upload is off, the step is skipped. When the values turn it on but the installed chart
+   version has no upload, the step fails.
+
+Step 9 runs only when `terraform/` was applied. It checks that:
+
+- The connector Terraform declares is registered and `available`, and a second `terraform plan`
+  finds nothing to change.
+- `alice`, a member of the granted group, sees `tf-fetch`, turns it on, signs in to the
+  Connector Gateway as an MCP client does, and calls its tool.
+- `bob`, in no granted group, does not see `tf-fetch` and cannot turn it on, so his MCP
+  session lists no tool from it. The gateway serves a user only the connectors they turned
+  on, so that last check follows from the refusal and does not test the group rule again.
 
 Step 4 sends one request through the gateway's Anthropic API, so it needs a provider: it
 asks for `VERIFY_MODEL`, `claude-haiku-4-5` unless you set it, which must be a model your
-provider serves. A run takes about half a minute, and step 7 adds the time one bundle takes
-to collect and upload.
+provider serves. A run takes about a minute. Step 8 adds the time one bundle takes
+to collect and upload, and step 9 adds a `terraform plan`, two more MCP sign-ins and up to two
+minutes while the grant reaches the gateway.
 
 ## Tear it down
 

@@ -7,6 +7,7 @@
 #
 #   SEP_LICENSE_ID=... SEP_LICENSE_EMAIL=... ./up.sh   # the released chart at CHART_VERSION
 #   CHART=<chart dir> LOAD_IMAGES="<image> ..." ./up.sh # a chart and images you supply
+#   TERRAFORM=1 PROVIDER_BINARY=<path> ./up.sh          # also apply terraform/ (apply-terraform.sh)
 # shellcheck source=lib/common.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib/common.sh"
 
@@ -42,6 +43,8 @@ check_inputs() {
   fi
   local f
   for f in $EXTRA_VALUES; do [ -f "$f" ] || die "EXTRA_VALUES names $f, which does not exist"; done
+  # Checked here, before anything is installed, so a typo does not fail the run at its end.
+  if [ "${TERRAFORM:-0}" = 1 ]; then check_terraform_inputs; fi
 }
 
 create_cluster() {
@@ -280,4 +283,7 @@ install_mock_provider
 load_images
 install_sep
 "$ARCH_DIR/sync-users.sh"
+if [ "${TERRAFORM:-0}" = 1 ]; then
+  "$ARCH_DIR/apply-terraform.sh"
+fi
 summary

@@ -18,10 +18,19 @@ tasks:
   verify:
     desc: >
       Smoke-test the running architecture: console sign-in, the SCIM sync, a budget, one
-      AI Gateway request's spend and journal line, and a connector a non-admin can see. Exits non-zero on
+      AI Gateway request's spend and journal line, and a connector a non-admin can see. With terraform/
+      applied, also its connector, a granted member's tool call and a refused user. Exits non-zero on
       failure.
     cmds:
       - ./verify.sh
+
+  apply-terraform:
+    desc: >
+      Apply terraform/ with the Stacklok Terraform provider: a group, its members, a connector
+      and the group that may use it. Needs terraform on PATH and PROVIDER_BINARY set. Also
+      runs as part of `task up` when TERRAFORM=1.
+    cmds:
+      - ./apply-terraform.sh
 
   sync-users:
     desc: Push Keycloak's users and groups into SEP's directory over SCIM.
